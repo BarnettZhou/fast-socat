@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>socat 转发管理</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", monospace, sans-serif;
+         background: #0f1115; color: #d6dae2; margin: 0; padding: 24px; max-width: 1080px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 28px 0 10px; color: #9aa4b2; font-weight: 600; }
+  .sub { color: #6b7280; font-size: 12px; margin-bottom: 20px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #232834; white-space: nowrap; }
+  th { color: #7d8590; font-weight: 500; font-size: 12px; }
+  .mono { font-family: ui-monospace, Menlo, monospace; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; }
+  .tag.on { background: #123a24; color: #4ade80; }
+  .tag.off { background: #3a1a1a; color: #f87171; }
+  .tag.lan { background: #1a2a4a; color: #60a5fa; }
+  .tag.wl { background: #3a2f10; color: #fbbf24; }
+  .tag.local { background: #22262f; color: #9aa4b2; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 5px 12px;
+           font-size: 12px; cursor: pointer; }
+  button:hover { background: #1d4ed8; }
+  button.danger { background: #374151; color: #f87171; }
+  button.danger:hover { background: #4b5563; }
+  button.ghost { background: transparent; color: #9aa4b2; border: 1px solid #2a303c; }
+  button:disabled { opacity: .4; cursor: default; }
+  form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: #171b22;
+         border: 1px solid #232834; border-radius: 10px; padding: 14px; }
+  input[type=text], input[type=number], select { background: #0f1115; border: 1px solid #2a303c; color: #d6dae2;
+         border-radius: 6px; padding: 7px 10px; font-size: 13px; width: 140px; }
+  select { width: auto; }
+  input:focus { outline: 1px solid #2563eb; }
+  label { font-size: 12px; color: #9aa4b2; display: flex; gap: 5px; align-items: center; }
+  .err { color: #f87171; font-size: 12px; width: 100%; margin: 0; }
+  .empty { color: #565e6a; font-size: 13px; padding: 14px 4px; }
+  .arrow { color: #565e6a; padding: 0 4px; }
+  #toast { position: fixed; top: 16px; right: 16px; background: #1f2937; border: 1px solid #374151;
+           padding: 10px 16px; border-radius: 8px; font-size: 13px; display: none; }
+</style>
+</head>
+<body>
+<h1>socat 转发管理</h1>
+<div class="sub">本页每 5 秒自动刷新 · <a href="#" id="refresh" style="color:#60a5fa">立即刷新</a></div>
+
+<h2>已保存的规则</h2>
+<div id="rules"></div>
+
+<h2>未托管的 socat 进程</h2>
+<div id="unmanaged"></div>
+
+<h2>新增规则</h2>
+<form id="addForm">
+  <select name="proto" title="OpenSSL：socat 给转发套 TLS（用 ~/server.pem）；TCP：原始转发">
+    <option value="openssl" selected>OpenSSL（TLS 加密）</option>
+    <option value="tcp">TCP（不加密）</option>
+  </select>
+  <input type="text" name="name" placeholder="备注（可选）">
+  <input type="number" name="localPort" placeholder="本地端口" required min="1" max="65535">
+  <span class="arrow">→</span>
+  <input type="text" name="targetHost" placeholder="目标主机" required>
+  <input type="number" name="targetPort" placeholder="目标端口" required min="1" max="65535">
+  <input type="text" name="whitelist" placeholder="白名单 CIDR（可选）" title="如 192.168.1.0/24，仅允许该网段连接">
+  <label><input type="checkbox" name="lan"> 开放 LAN 访问</label>
+  <button type="submit">保存</button>
+  <p class="err" id="formErr"></p>
+</form>
+
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function toast(msg, bad) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.style.borderColor = bad ? '#7f1d1d' : '#374151';
+  t.style.display = 'block';
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.style.display = 'none', 2500);
+}
+
+function lanTag(lan) {
+  return lan ? '<span class="tag lan">LAN</span>' : '<span class="tag local">仅本机</span>';
+}
+function wlTag(wl) {
+  return wl ? '<span class="tag wl mono">' + esc(wl) + '</span>' : '<span class="tag local">无白名单</span>';
+}
+
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+
+async function api(path, method, body) {
+  const sep = path.includes('?') ? '&' : '?';
+  const res = await fetch(path + sep + 'token=' + encodeURIComponent(TOKEN), {
+    method: method || 'GET',
+    headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error((data.errors || ['请求失败']).join('；'));
+  return data;
+}
+
+async function refresh() {
+  try {
+    const data = await api('/api/status');
+    renderRules(data.rules);
+    renderUnmanaged(data.unmanaged);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderRules(rules) {
+  if (!rules.length) { $('#rules').innerHTML = '<div class="empty">暂无保存的规则</div>'; return; }
+  $('#rules').innerHTML = '<table><tr><th>状态</th><th>备注</th><th>协议</th><th>本地端口</th><th>转发目标</th><th>LAN</th><th>白名单</th><th>PID</th><th></th></tr>' +
+    rules.map(r => '<tr>' +
+      '<td>' + (r.running ? '<span class="tag on">运行中</span>' : '<span class="tag off">已停止</span>') + '</td>' +
+      '<td>' + esc(r.name || '—') + '</td>' +
+      '<td>' + ((r.proto || 'tcp') === 'openssl' ? '<span class="tag wl">TLS</span>' : '<span class="tag local">TCP</span>') + '</td>' +
+      '<td class="mono">' + r.localPort + '</td>' +
+      '<td class="mono">' + esc(r.targetHost) + ':' + r.targetPort + '</td>' +
+      '<td>' + lanTag(r.lan) + '</td>' +
+      '<td>' + wlTag(r.whitelist) + '</td>' +
+      '<td class="mono">' + (r.pid || '—') + '</td>' +
+      '<td>' +
+        (r.running
+          ? '<button class="danger" onclick="stopRule(\'' + r.id + '\')">停止</button>'
+          : '<button onclick="startRule(\'' + r.id + '\')">启动</button>') +
+        ' <button class="ghost" onclick="delRule(\'' + r.id + '\')">删除</button>' +
+      '</td></tr>').join('') + '</table>';
+}
+
+function renderUnmanaged(list) {
+  if (!list.length) { $('#unmanaged').innerHTML = '<div class="empty">没有未托管的 socat 转发进程</div>'; return; }
+  $('#unmanaged').innerHTML = '<table><tr><th>PID</th><th>协议</th><th>本地端口</th><th>转发目标</th><th>LAN</th><th>白名单</th><th></th></tr>' +
+    list.map(p => '<tr>' +
+      '<td class="mono">' + p.pid + '</td>' +
+      '<td class="mono">' + esc(p.proto) + '</td>' +
+      '<td class="mono">' + (p.localPort ?? '?') + '</td>' +
+      '<td class="mono">' + esc(p.targetHost || '?') + ':' + (p.targetPort ?? '?') + '</td>' +
+      '<td>' + lanTag(p.lan) + '</td>' +
+      '<td>' + wlTag(p.whitelist) + '</td>' +
+      '<td><button class="danger" onclick="killPid(' + p.pid + ')">结束进程</button></td></tr>').join('') + '</table>';
+}
+
+async function startRule(id) { try { await api('/api/rules/' + id + '/start', 'POST'); toast('已启动'); refresh(); } catch (e) { toast(e.message, true); } }
+async function stopRule(id) { try { await api('/api/rules/' + id + '/stop', 'POST'); toast('已停止'); refresh(); } catch (e) { toast(e.message, true); } }
+async function killPid(pid) {
+  if (!confirm('结束 socat 进程 ' + pid + '？')) return;
+  try { await api('/api/kill', 'POST', { pid }); toast('已结束'); refresh(); } catch (e) { toast(e.message, true); }
+}
+async function delRule(id) {
+  if (!confirm('删除该规则？（如正在运行，进程不会被停止）')) return;
+  try { await api('/api/rules/' + id, 'DELETE'); toast('已删除'); refresh(); } catch (e) { toast(e.message, true); }
+}
+
+$('#addForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('#formErr').textContent = '';
+  const f = e.target;
+  try {
+    await api('/api/rules', 'POST', {
+      name: f.name.value,
+      proto: f.proto.value,
+      localPort: f.localPort.value,
+      targetHost: f.targetHost.value,
+      targetPort: f.targetPort.value,
+      whitelist: f.whitelist.value,
+      lan: f.lan.checked,
+    });
+    f.reset();
+    toast('已保存');
+    refresh();
+  } catch (e2) { $('#formErr').textContent = e2.message; }
+});
+$('#refresh').addEventListener('click', e => { e.preventDefault(); refresh(); });
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
